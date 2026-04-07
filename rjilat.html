@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<title>VOIDRUN</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    background: #050508;
+    width: 100%; height: 100%;
+    overflow: hidden;
+    font-family: monospace;
+    user-select: none;
+    touch-action: none;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  #ui {
+    display: flex; align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    max-width: 480px;
+    padding: 0 4px;
+    margin-bottom: 8px;
+  }
+  .label { font-size: 10px; letter-spacing: 0.15em; color: rgba(255,255,255,0.25); text-transform: uppercase; }
+  .val { font-size: 20px; color: #fff; letter-spacing: 0.05em; margin-top: 2px; }
+  .val.hi { color: #ffd60a; }
+  canvas { display: block; border: 1px solid rgba(255,255,255,0.06); border-radius: 4px; touch-action: none; }
+  #hint { margin-top: 8px; font-size: 10px; color: rgba(255,255,255,0.2); letter-spacing: 0.1em; text-align: center; }
+
+  /* Virtual joystick zone shown on mobile */
+  #joystick-wrap {
+    display: none;
+    position: fixed;
+    bottom: 0; left: 0; right: 0;
+    height: 160px;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+  #joystick-base {
+    width: 100px; height: 100px;
+    border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.1);
+    background: rgba(255,255,255,0.04);
+    position: relative;
+    pointer-events: none;
+  }
+  #joystick-stick {
+    width: 44px; height: 44px;
+    border-radius: 50%;
+    background: rgba(0,210,255,0.35);
+    border: 2px solid #00d2ff;
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <div><div class="label">Score</div><div class="val" id="score">0</div></div>
+  <div style="text-align:center"><div class="label">VOIDRUN</div><div style="font-size:10px;color:rgba(255,255,255,0.12);margin-top:3px;letter-spacing:0.1em">SURVIVE</div></div>
+  <div style="text-align:right"><div class="label">Best</div><div class="val hi" id="best">0</div></div>
+</div>
+
+<canvas id="c"></canvas>
+<div id="hint">TAP TO START</div>
+
+<div id="joystick-wrap">
+  <div id="joystick-base"><div id="joystick-stick"></div></div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const joystickWrap = document.getElementById('joystick-wrap');
+const jBase = document.getElementById('joystick-base');
+const jStick = document.getElementById('joystick-stick');
+
+// Responsive canvas sizing
+let W, H, scale;
+function resize() {
+  const maxW = Math.min(window.innerWidth, 480);
+  const uiH = document.getElementById('ui').offsetHeight + 30;
+  const hintH = 30;
+  const maxH = window.innerHeight - uiH - hintH - (isMobile ? 160 : 0);
+  const aspect = 480 / 600;
+  W = Math.min(maxW, maxH * aspect);
+  H = W / aspect;
+  scale = W / 480;
+  canvas.width = 480;
+  canvas.height = 600;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  document.getElementById('ui').style.width = W + 'px';
+  // reposition stars
+  if (stars) stars.forEach(s => { s.x = Math.random()*480; s.y = Math.random()*600; });
+}
+
+const isMobile = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+if (isMobile) joystickWrap.style.display = 'flex';
+
+window.addEventListener('resize', resize);
+
+// Game state
+let state = 'idle';
+let score = 0, best = 0, frame = 0;
+let player, bullets, enemies, particles, stars;
+
+// Input — unified pointer position in canvas coords
+let mx = 240, my = 520;
+
+// ── Mouse ──
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mx = (e.clientX - r.left) / scale;
+  my = (e.clientY - r.top) / scale;
+});
+canvas.addEventListener('click', () => {
+  if (state === 'idle' || state === 'dead') startGame();
+});
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' && (state === 'idle' || state === 'dead')) startGame();
+});
+
+// ── Touch — drag finger to move player ──
+let touchId = null, touchStartX = 0, touchStartY = 0, touchStartMX = 240, touchStartMY = 520;
+let joyActive = false, joyBaseX = 0, joyBaseY = 0;
+const JOY_MAX = 50;
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (state === 'idle' || state === 'dead') { startGame(); return; }
+  const t = e.changedTouches[0];
+  touchId = t.identifier;
+  touchStartX = t.clientX;
+  touchStartY = t.clientY;
+  touchStartMX = mx;
+  touchStartMY = my;
+
+  // Show joystick at touch point
+  joyActive = true;
+  const r = canvas.getBoundingClientRect();
+  joyBaseX = t.clientX;
+  joyBaseY = t.clientY;
+  jBase.style.left = (joyBaseX - 50) + 'px';
+  jBase.style.top = (joyBaseY - 50) + 'px';
+  jBase.style.position = 'fixed';
+  joystickWrap.style.pointerEvents = 'none';
+}, { passive: false });
+
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    if (t.identifier !== touchId) continue;
+    const dx = t.clientX - touchStartX;
+    const dy = t.clientY - touchStartY;
+
+    // Move joystick stick visually
+    const dist = Math.min(Math.sqrt(dx*dx+dy*dy), JOY_MAX);
+    const angle = Math.atan2(dy, dx);
+    const jx = Math.cos(angle)*Math.min(Math.abs(dx),JOY_MAX);
+    const jy = Math.sin(angle)*Math.min(Math.abs(dy),JOY_MAX);
+    jStick.style.transform = `translate(calc(-50% + ${jx}px), calc(-50% + ${jy}px))`;
+
+    // Move player by delta / scale
+    mx = Math.max(10, Math.min(470, touchStartMX + dx / scale));
+    my = Math.max(10, Math.min(590, touchStartMY + dy / scale));
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    if (t.identifier === touchId) {
+      touchId = null;
+      joyActive = false;
+      jStick.style.transform = 'translate(-50%, -50%)';
+      // anchor new base to current player pos
+      touchStartX = t.clientX;
+      touchStartY = t.clientY;
+      touchStartMX = mx;
+      touchStartMY = my;
+    }
+  }
+}, { passive: false });
+
+function startGame() {
+  state = 'playing';
+  score = 0; frame = 0;
+  mx = 240; my = 520;
+  player = { x: 240, y: 520, r: 10, trail: [] };
+  bullets = [];
+  enemies = [];
+  particles = [];
+  document.getElementById('hint').textContent = isMobile ? 'DRAG TO DODGE · AUTO FIRES' : 'MOVE MOUSE TO DODGE · AUTO FIRES';
+}
+
+// Stars
+stars = Array.from({length: 80}, () => ({
+  x: Math.random()*480, y: Math.random()*600,
+  r: Math.random()*1.2, a: Math.random()
+}));
+
+function burst(x, y, color, n=12) {
+  for (let i = 0; i < n; i++) {
+    const angle = Math.random() * Math.PI*2;
+    const speed = 1 + Math.random()*4;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle)*speed, vy: Math.sin(angle)*speed,
+      life: 1, decay: 0.03 + Math.random()*0.04,
+      r: 1.5 + Math.random()*2, color
+    });
+  }
+}
+
+function spawnEnemy() {
+  const types = ['ball','diamond','spinner'];
+  const type = types[Math.floor(Math.random()*types.length)];
+  const x = 30 + Math.random()*(480-60);
+  const speed = 1.5 + Math.min(score*0.008, 4);
+  const colors = ['#ff4d6d','#00d2ff','#ffd60a','#a855f7','#00f5a0'];
+  const color = colors[Math.floor(Math.random()*colors.length)];
+  enemies.push({ x, y: -20, type, color, vx: (Math.random()-0.5)*2, vy: speed, r: type==='ball'?14:12, angle:0, hp:1 });
+}
+
+let lastShot = 0;
+function shoot() {
+  const now = Date.now();
+  const rate = Math.max(120, 300 - score*0.5);
+  if (now - lastShot > rate) {
+    bullets.push({ x: player.x, y: player.y-16, vy: -10, r: 3 });
+    lastShot = now;
+  }
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  ctx.fillStyle = 'rgba(5,5,8,0.88)';
+  ctx.fillRect(0, 0, 480, 600);
+
+  stars.forEach(s => {
+    ctx.globalAlpha = s.a * 0.6;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI*2); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+
+  if (state === 'idle') { drawIdle(); return; }
+
+  if (state === 'playing') {
+    frame++;
+    score += 0.05;
+    document.getElementById('score').textContent = Math.floor(score);
+
+    player.x += (mx - player.x) * 0.14;
+    player.y += (my - player.y) * 0.14;
+    player.x = Math.max(player.r, Math.min(480-player.r, player.x));
+    player.y = Math.max(player.r, Math.min(600-player.r, player.y));
+
+    player.trail.push({x: player.x, y: player.y});
+    if (player.trail.length > 18) player.trail.shift();
+
+    shoot();
+
+    const spawnRate = Math.max(25, 80 - Math.floor(score/10));
+    if (frame % spawnRate === 0) spawnEnemy();
+
+    bullets = bullets.filter(b => b.y > -10);
+    bullets.forEach(b => b.y += b.vy);
+
+    enemies.forEach(e => {
+      e.x += e.vx; e.y += e.vy; e.angle += 0.05;
+      if (e.x < e.r || e.x > 480-e.r) e.vx *= -1;
+    });
+    enemies = enemies.filter(e => e.y < 630);
+
+    bullets.forEach(b => {
+      enemies.forEach(e => {
+        if (e.hp <= 0) return;
+        const dx = b.x-e.x, dy = b.y-e.y;
+        if (Math.sqrt(dx*dx+dy*dy) < e.r+b.r) {
+          e.hp--; b.y = -999;
+          burst(e.x, e.y, e.color, 8);
+          if (e.hp <= 0) { burst(e.x, e.y, e.color, 20); score += 5; }
+        }
+      });
+    });
+    enemies = enemies.filter(e => e.hp > 0);
+
+    enemies.forEach(e => {
+      const dx = player.x-e.x, dy = player.y-e.y;
+      if (Math.sqrt(dx*dx+dy*dy) < player.r+e.r-4) {
+        burst(player.x, player.y, '#ffffff', 30);
+        state = 'dead';
+        if (score > best) best = score;
+        document.getElementById('best').textContent = Math.floor(best);
+      }
+    });
+
+    // Trail
+    player.trail.forEach((t, i) => {
+      const a = i / player.trail.length;
+      ctx.globalAlpha = a * 0.4;
+      ctx.fillStyle = '#00d2ff';
+      ctx.beginPath(); ctx.arc(t.x, t.y, player.r*a, 0, Math.PI*2); ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+
+    // Player
+    ctx.save();
+    ctx.shadowColor = '#00d2ff'; ctx.shadowBlur = 20;
+    ctx.fillStyle = '#00d2ff';
+    ctx.beginPath(); ctx.arc(player.x, player.y, player.r, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(player.x, player.y, player.r*0.45, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    // Bullets
+    bullets.forEach(b => {
+      ctx.save(); ctx.shadowColor='#fff'; ctx.shadowBlur=8;
+      ctx.fillStyle='#fff';
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fill();
+      ctx.restore();
+    });
+
+    // Enemies
+    enemies.forEach(e => {
+      ctx.save();
+      ctx.translate(e.x, e.y); ctx.rotate(e.angle);
+      ctx.shadowColor = e.color; ctx.shadowBlur = 16;
+      ctx.fillStyle = e.color;
+      if (e.type === 'ball') {
+        ctx.beginPath(); ctx.arc(0,0,e.r,0,Math.PI*2); ctx.fill();
+        ctx.fillStyle='rgba(0,0,0,0.4)';
+        ctx.beginPath(); ctx.arc(0,0,e.r*0.5,0,Math.PI*2); ctx.fill();
+      } else if (e.type === 'diamond') {
+        ctx.beginPath();
+        ctx.moveTo(0,-e.r); ctx.lineTo(e.r,0); ctx.lineTo(0,e.r); ctx.lineTo(-e.r,0);
+        ctx.closePath(); ctx.fill();
+      } else {
+        for (let i=0;i<3;i++) {
+          ctx.save(); ctx.rotate(i*Math.PI*2/3);
+          ctx.fillRect(-3,-e.r,6,e.r); ctx.restore();
+        }
+        ctx.beginPath(); ctx.arc(0,0,5,0,Math.PI*2); ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  // Particles
+  particles.forEach(p => {
+    p.x+=p.vx; p.y+=p.vy; p.vy+=0.05; p.life-=p.decay;
+    ctx.globalAlpha = Math.max(0,p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+  });
+  particles = particles.filter(p => p.life>0);
+  ctx.globalAlpha = 1;
+
+  if (state === 'dead') drawDead();
+}
+
+function drawIdle() {
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 36px monospace';
+  ctx.fillText('VOIDRUN', 240, 220);
+  ctx.font = '12px monospace';
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.fillText('DODGE THE SHAPES · AUTO FIRE', 240, 260);
+  ctx.fillText(isMobile ? 'TAP TO START' : 'CLICK OR SPACE TO START', 240, 288);
+
+  const t = Date.now()/1000;
+  ['#ff4d6d','#00d2ff','#ffd60a'].forEach((c,i) => {
+    const x = 240 + Math.cos(t+i*2.1)*60;
+    const y = 360 + Math.sin(t*0.7+i)*20;
+    ctx.save();
+    ctx.shadowColor=c; ctx.shadowBlur=12; ctx.fillStyle=c;
+    ctx.translate(x,y); ctx.rotate(t+i);
+    ctx.beginPath(); ctx.moveTo(0,-10); ctx.lineTo(10,0); ctx.lineTo(0,10); ctx.lineTo(-10,0); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  });
+
+  if (isMobile) {
+    ctx.fillStyle = 'rgba(255,255,255,0.18)';
+    ctx.font = '11px monospace';
+    ctx.fillText('DRAG FINGER TO MOVE YOUR SHIP', 240, 430);
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawDead() {
+  ctx.fillStyle = 'rgba(5,5,8,0.72)';
+  ctx.fillRect(0,0,480,600);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff4d6d';
+  ctx.font = 'bold 32px monospace';
+  ctx.fillText('YOU DIED', 240, 240);
+  ctx.fillStyle = '#fff';
+  ctx.font = '14px monospace';
+  ctx.fillText(`SCORE  ${Math.floor(score)}`, 240, 290);
+  ctx.fillStyle = '#ffd60a';
+  ctx.fillText(`BEST   ${Math.floor(best)}`, 240, 316);
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.font = '11px monospace';
+  ctx.fillText(isMobile ? 'TAP TO RETRY' : 'CLICK OR SPACE TO RETRY', 240, 370);
+  ctx.textAlign = 'left';
+  document.getElementById('hint').textContent = isMobile ? 'TAP TO RETRY' : 'CLICK OR SPACE TO RETRY';
+}
+
+resize();
+loop();
+</script>
+</body>
+</html>
